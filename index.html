@@ -683,7 +683,20 @@ function setQuestions(list) {
   BANK = QUESTION_BANK.filter(q => q && typeof q === "object")
     .map(q => ({ ...q, options: Array.isArray(q.options) ? q.options : [], explanation: q.explanation || {} }));
   byId = new Map(BANK.map(q => [q.id, q]));
+  bankIds = new Set(byId.keys());
+  SPECIAL.forEach((q, id) => { if (!byId.has(id)) byId.set(id, q); });   // keep a running 特別試験 readable
   validateBank();
+}
+/* 特別試験: a fixed question set the server sends only for its 試験コード. Its questions are added to byId
+   (so the CBT / results / review work unchanged) but NEVER to BANK — 学習, 問題一覧 and normal mock exams
+   only ever use BANK, and progress (srs) is never written for them. */
+let bankIds = new Set();
+const SPECIAL = new Map();
+function addSpecial(list) {
+  (Array.isArray(list) ? list : []).filter(q => q && typeof q === "object" && !bankIds.has(q.id)).forEach(q => {
+    const n = { ...q, options: Array.isArray(q.options) ? q.options : [], explanation: q.explanation || {} };
+    SPECIAL.set(n.id, n); byId.set(n.id, n);
+  });
 }
 /* Returns true if the server sent a new question set. */
 function applyQuestions(res) {
@@ -1600,11 +1613,46 @@ function renderExamStart() {
 let examCodeDraft = "";   // 試験コード typed on the start screen (kept while switching 本番形式/ミニ模試)
 
 function startExam() {
+  const code = normalizeCode(examCodeDraft);
+  if (!code) return startNormalExam("");
+  // A code may belong to a 特別試験 (fixed set kept on the server) — ask first; otherwise draw a seeded exam.
+  const btn = document.getElementById("btn-start-exam");
+  if (btn) { btn.disabled = true; btn.textContent = "確認中…"; }
+  const restore = () => { if (btn) { btn.disabled = false; btn.textContent = "試験を開始する"; } };
+  api("special", { code }).then(res => {
+    restore();
+    if (Array.isArray(res.questions) && res.questions.length) startSpecialExam(code, res.questions);
+    else startNormalExam(code);
+  }).catch(err => {
+    restore();
+    if (err && err.code === "AUTH") { forceLogout("ログインの有効期限が切れました。もう一度ログインしてください。"); return; }
+    openModal(`
+      <div class="modal-title">試験コードを確認できませんでした</div>
+      <p style="font-size:0.88rem;color:var(--text-sub);margin-top:8px">通信できないため、このコードの試験を確認できません。<br>電波の良い場所でもう一度お試しください。</p>
+      <div class="modal-actions"><button class="btn-secondary" id="sp-normal">通常の問題で開始</button><button class="btn-primary" id="sp-back">戻る</button></div>`);
+    document.getElementById("sp-back").onclick = closeModal;
+    document.getElementById("sp-normal").onclick = () => { closeModal(); startNormalExam(code); };
+  });
+}
+
+function startSpecialExam(code, list) {
+  addSpecial(list);
+  const ids = list.map(q => q.id).filter(id => SPECIAL.has(id));
+  if (!ids.length) return;
+  const now = Date.now();
+  exam = { type: "full", special: true, specialQs: ids.map(id => SPECIAL.get(id)),   // kept so a reload can resume it
+           ids, answers: {}, flags: {}, current: 0, startAt: now, endAt: now + examMinutes(ids.length) * 60000,
+           orders: ids.map(id => optionOrder(byId.get(id))),
+           code, bankSize: 0, focusLost: 0, flagged: false };
+  persistExam();
+  openCbt();
+}
+
+function startNormalExam(code) {
   const type = prefs.examType;
   const plan = planExam(type);
   // 試験コード → seeded PRNG (same code + same format + same question bank = identical exam on every device).
   // Pools are sorted by id first so the draw never depends on the order the bank arrived in.
-  const code = normalizeCode(examCodeDraft);
   const rnd = code ? mulberry32(hashSeed(`${code}|${type}`)) : Math.random;
   const ids = [];
   plan.forEach(p => shuffled(BANK.filter(q => q.category === p.name).sort((a, b) => a.id - b.id), rnd)
@@ -1799,7 +1847,7 @@ function scoreExam(ex) {
   used.forEach(s => { if (s.correct / s.total < CFG.passSubject) reasons.push(`${s.name} が科目別基準 ${pct(CFG.passSubject)} を下回っています`); });
   if (tabooHits.length >= CFG.tabooFailCount) reasons.push(`禁忌肢を ${tabooHits.length} 問で選択しました`);
   return {
-    type: ex.type, ids: ex.ids, answers: ex.answers, orders: ex.orders, code: ex.code || "", bankSize: ex.bankSize,
+    type: ex.type, special: Boolean(ex.special), ids: ex.ids, answers: ex.answers, orders: ex.orders, code: ex.code || "", bankSize: ex.bankSize,
     focusLost: ex.focusLost || 0, flagged: Boolean(ex.flagged),
     // exact time on the exam, split into inside / outside the exam screen (outside = counted absences ≥ grace period)
     usedMs: Math.max(0, Math.min(Date.now(), ex.endAt) - ex.startAt),
@@ -1817,16 +1865,17 @@ function finishExam(timeUp) {
   const result = scoreExam(exam);
   // wrong answers in the mock exam count as misses and come back in today's review
   let changed = false;
-  result.ids.forEach((id, i) => { if (result.answers[i] !== byId.get(id).answer) { markMissed(id); changed = true; } });
+  // (特別試験 questions are not in the study bank → no progress is recorded for them)
+  result.ids.forEach((id, i) => { if (bankIds.has(id) && result.answers[i] !== byId.get(id).answer) { markMissed(id); changed = true; } });
   if (changed) saveState();
 
   lastResult = result;
   exam = null;
   lsDel(examKey());
   closeCbt();
-  history.unshift({ date: new Date().toISOString(), type: result.type === "mini" ? "ミニ模試" : "本番形式", correct: result.correct, total: result.total, pass: result.pass, code: result.code });
+  history.unshift({ date: new Date().toISOString(), type: result.special ? "特別試験" : result.type === "mini" ? "ミニ模試" : "本番形式", correct: result.correct, total: result.total, pass: result.pass, code: result.code });
   queueExamResult({
-    type: result.type, correct: result.correct, total: result.total, pass: result.pass, code: result.code,
+    type: result.special ? "special" : result.type, correct: result.correct, total: result.total, pass: result.pass, code: result.code,
     focusLost: result.code ? result.focusLost : "", flagged: result.flagged,
     insideSec: result.code ? Math.round((result.usedMs - result.awayMs) / 1000) : "",
     awaySec: result.code ? Math.round(result.awayMs / 1000) : "",
@@ -1847,8 +1896,8 @@ function renderResult(timeUp) {
   el.innerHTML = `
     ${timeUp ? `<div class="warn-note" style="margin:0 0 14px">⏰ 試験時間が終了したため自動採点しました。</div>` : ""}
     <div class="card result-hero">
-      <div style="font-size:0.78rem;color:var(--text-muted)">${r.type === "mini" ? "ミニ模試" : "本番形式"}・参考判定</div>
-      ${r.code ? `<div class="result-code">試験コード <b>${escapeHtml(r.code)}</b>${r.bankSize ? `（問題バンク ${r.bankSize}問）` : ""}</div>
+      <div style="font-size:0.78rem;color:var(--text-muted)">${r.special ? "特別試験" : r.type === "mini" ? "ミニ模試" : "本番形式"}・参考判定</div>
+      ${r.code ? `<div class="result-code">試験コード <b>${escapeHtml(r.code)}</b>${r.special ? "（特別試験）" : r.bankSize ? `（問題バンク ${r.bankSize}問）` : ""}</div>
         <div class="integrity">
           <span>所要時間 ${fmtDur(r.usedMs)}</span>
           <span>画面内 ${fmtDur(Math.max(0, r.usedMs - r.awayMs))}</span>
@@ -1876,7 +1925,7 @@ function renderResult(timeUp) {
 
     <div class="card result-actions">
       <button class="btn-primary" id="res-retake">もう一度受験する</button>
-      ${r.ids.some((id, i) => r.answers[i] !== byId.get(id).answer) ? `<button class="btn-secondary" id="res-practice">間違えた問題を復習する</button>` : ""}
+      ${r.ids.some((id, i) => bankIds.has(id) && r.answers[i] !== byId.get(id).answer) ? `<button class="btn-secondary" id="res-practice">間違えた問題を復習する</button>` : ""}
     </div>
 
     <div class="card controls" style="flex-direction:row;align-items:center;justify-content:space-between">
@@ -1897,12 +1946,13 @@ function renderResult(timeUp) {
   `;
   document.getElementById("res-retake").onclick = () => setAppMode("EXAM");
   const rp = document.getElementById("res-practice");
-  if (rp) rp.onclick = () => { setAppMode("PRACTICE"); startStudy({ main: r.ids.filter((id, i) => r.answers[i] !== byId.get(id).answer) }); };
+  if (rp) rp.onclick = () => { setAppMode("PRACTICE"); startStudy({ main: r.ids.filter((id, i) => bankIds.has(id) && r.answers[i] !== byId.get(id).answer) }); };
   el.querySelectorAll("[data-rv]").forEach(b => b.onclick = () => { reviewWrongOnly = b.dataset.rv === "wrong"; renderResult(false); });
 }
 
 function maybeResumeExam() {
   const saved = lsGet(examKey());
+  if (saved && saved.special) addSpecial(saved.specialQs);
   if (!saved || !Array.isArray(saved.ids) || !saved.ids.every(id => byId.has(id))) { lsDel(examKey()); return; }
   exam = saved;
   if (Date.now() >= exam.endAt) { finishExam(true); return; }
@@ -2243,7 +2293,7 @@ function resetSessionVars() {
 }
 function forceLogout(msg) {
   lsDel(SESSION_KEY); session = null;
-  lsDel(QCACHE_KEY); lsDel(LINKS_KEY); LINKS = []; lsDel(BOOKS_KEY); BOOKS = null; booksVersion = null; if (reader) closeReader(); setQuestions([]); questionsVersion = null;
+  lsDel(QCACHE_KEY); lsDel(LINKS_KEY); LINKS = []; lsDel(BOOKS_KEY); BOOKS = null; booksVersion = null; if (reader) closeReader(); SPECIAL.clear(); setQuestions([]); questionsVersion = null;
   resetSessionVars();
   showLogin(msg);
 }
@@ -2252,7 +2302,7 @@ function logout() {
   if (!confirm(unsaved ? "保存されていない学習履歴があります。ログアウトすると失われます。ログアウトしますか？" : "ログアウトしますか？")) return;
   api("logout").catch(() => {});
   lsDel(CACHE_PREFIX + userEmail);
-  lsDel(QCACHE_KEY); lsDel(LINKS_KEY); LINKS = []; lsDel(BOOKS_KEY); BOOKS = null; booksVersion = null; if (reader) closeReader(); setQuestions([]); questionsVersion = null;
+  lsDel(QCACHE_KEY); lsDel(LINKS_KEY); LINKS = []; lsDel(BOOKS_KEY); BOOKS = null; booksVersion = null; if (reader) closeReader(); SPECIAL.clear(); setQuestions([]); questionsVersion = null;
   lsDel(SESSION_KEY); session = null;
   resetSessionVars();
   showLogin();
