@@ -750,7 +750,8 @@ function api(action, payload) {
   return fetch(API_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain;charset=utf-8" },  // avoids CORS preflight
-    body: JSON.stringify(Object.assign({ action, token: session && session.token }, payload || {}))
+    // clientVersion 2 = this app reads the compact progress format (older apps are sent the old format)
+    body: JSON.stringify(Object.assign({ action, token: session && session.token, clientVersion: 2 }, payload || {}))
   })
     .then(r => { if (!r.ok) throw new Error("通信エラー (" + r.status + ")"); return r.json(); })
     .then(j => { if (!j.ok) { const e = new Error(j.error || "エラーが発生しました"); e.code = j.code; throw e; } return j; });
@@ -758,7 +759,46 @@ function api(action, payload) {
 function cacheLocal() {
   if (userEmail) lsSet(CACHE_PREFIX + userEmail, { state, history, dirty: dirty || saving });
 }
+/* ---------- Compact save format (v2) ----------
+   The server keeps all progress in ONE Sheets cell (max 50,000 chars). The old format spent ~90 chars per question
+   ({"156":{"s":2,"st":0,"i":4,"e":2.5,"r":2,"w":1,"t":1795562710240,"d":1795908310240}}). v2 gives every question
+   a fixed slot = its id (ids are never renumbered: a deleted question leaves an empty slot, new questions are appended):
+     srs: "s,st,i,e,r,w,t,dt;…"  slot k = id k+1 · t = seconds since PACK_BASE (base36) · dt = d − t in seconds (base36, "" = due at t)
+     ans: one char per slot, "0"–"9" = last chosen option in 学習, "-" = none
+   ≈ 25 chars per studied question, so ~1,700 questions fit. Only the wire/sheet format changes:
+   in memory and in localStorage the app keeps the usual { answers, srs, days }. */
+const PACK_BASE = 1767193200;   // 2026-01-01 00:00 JST, in seconds
+function packState(st) {
+  const ids = Object.keys(st.srs).concat(Object.keys(st.answers)).map(Number).filter(n => Number.isInteger(n) && n > 0);
+  const n = ids.length ? Math.max(...ids) : 0;
+  const srs = new Array(n).fill(""), ans = new Array(n).fill("-");
+  Object.keys(st.srs).forEach(id => {
+    const k = Number(id) - 1, c = st.srs[id];
+    if (!(k >= 0 && k < n) || !c) return;
+    const t = c.t ? Math.round(c.t / 1000) : 0;
+    const dt = t && c.d && Math.round(c.d / 1000) !== t ? (Math.round(c.d / 1000) - t).toString(36) : "";
+    srs[k] = [c.s === 2 ? 2 : 1, c.st || 0, c.i || 0, c.e || 2.5, c.r || 0, c.w || 0, t ? (t - PACK_BASE).toString(36) : "", dt].join(",");
+  });
+  Object.keys(st.answers).forEach(id => {
+    const k = Number(id) - 1, a = st.answers[id];
+    if (k >= 0 && k < n && Number.isInteger(a) && a >= 0 && a <= 9) ans[k] = String(a);
+  });
+  return { v: 2, srs: srs.join(";"), ans: ans.join(""), days: st.days };
+}
+function unpackState(p) {
+  const out = { answers: {}, srs: {}, days: (p.days && typeof p.days === "object") ? p.days : {} };
+  String(p.srs || "").split(";").forEach((row, k) => {
+    if (!row) return;
+    const f = row.split(",");
+    const t = f[6] ? (PACK_BASE + parseInt(f[6], 36)) * 1000 : 0;
+    out.srs[k + 1] = { s: Number(f[0]) === 2 ? 2 : 1, st: Number(f[1]) || 0, i: Number(f[2]) || 0, e: Number(f[3]) || 2.5,
+                       r: Number(f[4]) || 0, w: Number(f[5]) || 0, d: t && f[7] ? t + parseInt(f[7], 36) * 1000 : t, t };
+  });
+  String(p.ans || "").split("").forEach((ch, k) => { if (ch >= "0" && ch <= "9") out.answers[k + 1] = Number(ch); });
+  return out;
+}
 function normalizeState(s) {
+  if (s && s.v === 2) return unpackState(s);
   const obj = o => (o && typeof o === "object" && !Array.isArray(o)) ? o : {};
   s = obj(s);
   const out = { answers: obj(s.answers), srs: obj(s.srs), days: obj(s.days) };
@@ -787,7 +827,7 @@ function flushSave() {
   clearTimeout(saveTimer);
   if (saving || !dirty || !session) return;
   saving = true; dirty = false; setSync("saving");
-  api("save", { state, summary: computeSummary() })
+  api("save", { state: packState(state), summary: computeSummary() })
     .then(() => { saving = false; if (dirty) flushSave(); else { setSync("saved"); cacheLocal(); } })
     .catch(e => {
       saving = false; dirty = true; cacheLocal();
