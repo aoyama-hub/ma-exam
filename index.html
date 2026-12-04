@@ -1123,7 +1123,9 @@ function reopenOpts() { document.getElementById("btn-study-opts").click(); }
 /* Shared explanation block (practice + exam review) */
 /* Choices are shown in a shuffled order. `order` = original option indexes in display order;
    answers are always stored as the ORIGINAL index (q.answer, taboo, details stay as in the data). */
-function optionOrder(q, rnd) { return shuffled(q.options.map((_, i) => i), rnd); }
+// Choice shuffling was REMOVED (2026-12-04, user's request: many questions are 「いくつあるか」 with 1つ〜4つ).
+// Options always show in their original order; saved exams with an old shuffled order still replay correctly.
+function optionOrder(q) { return q.options.map((_, i) => i); }
 function validOrder(q, order) {
   return Array.isArray(order) && order.length === q.options.length && order.slice().sort().every((v, i) => v === i) ? order : q.options.map((_, i) => i);
 }
@@ -1427,7 +1429,7 @@ function renderStudy(newCard) {
   }
 
   const id = study.current, q = byId.get(id), a = study.answered, c = card(id), lv = level(id);
-  if (newCard || !study.order || study.order.length !== q.options.length) study.order = optionOrder(q);   // new shuffle each time a card comes up
+  if (newCard || !study.order || study.order.length !== q.options.length) study.order = optionOrder(q);   // original order (shuffle removed)
   body.innerHTML = `<div class="study-card">
     <div class="study-meta"><span class="q-category">${escapeHtml(q.category)}</span>
       <span class="lv-tag"><span class="lv-dot lv-${lv}"></span>${LEVELS[lv]}</span>
@@ -1590,7 +1592,7 @@ function renderExamStart() {
         <input id="exam-code" class="search-input code-input" type="text" inputmode="text" autocapitalize="characters" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="12" placeholder="例：EXAM01" value="${escapeHtml(examCodeDraft)}">
         <button type="button" class="btn-small" id="btn-gen-code">ランダム生成</button>
       </div>
-      <div class="note">同じコードを入力した人は、同じ問題・同じ順番で受験できます（選択肢の並びは人ごとに異なります）。空欄のときは毎回ランダムに出題されます。<br>コード使用時は、コピー操作ができず、試験画面から${FOCUS_GRACE_MS / 1000 >= 1 ? ` ${FOCUS_GRACE_MS / 1000} 秒以上` : ""}離れた回数が記録されます。</div>
+      <div class="note">同じコードを入力した人は、同じ問題・同じ順番で受験できます。空欄のときは毎回ランダムに出題されます。<br>コード使用時は、コピー操作ができず、試験画面から${FOCUS_GRACE_MS / 1000 >= 1 ? ` ${FOCUS_GRACE_MS / 1000} 秒以上` : ""}離れた回数が記録されます。</div>
       <button class="btn-primary" id="btn-start-exam" style="margin-top:14px" ${n === 0 ? "disabled" : ""}>試験を開始する</button>
     </div>
 
@@ -1659,7 +1661,7 @@ function startNormalExam(code) {
     .slice(0, p.take).forEach(q => ids.push(q.id)));
   if (!ids.length) return;
   const now = Date.now();
-  // Choice order is shuffled PER PERSON (not seeded), so neighbours with the same code can't copy "1, 3, 2".
+  // Choices are shown in their original order (per-person shuffle removed 2026-12-04).
   exam = { type, ids, answers: {}, flags: {}, current: 0, startAt: now, endAt: now + examMinutes(ids.length) * 60000,
            orders: ids.map(id => optionOrder(byId.get(id))),   // fixed for the whole exam (and its review)
            code, bankSize: BANK.length, focusLost: 0, flagged: false };
